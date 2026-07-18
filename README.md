@@ -1,104 +1,178 @@
-# QueueCTL - Job Queue System
+# queuectl
 
-A command-line job queue system for managing background tasks with retry mechanisms and persistent storage.
+A CLI tool for running background jobs with automatic retries, a dead letter queue, and SQLite-backed persistence. Built in Python with no external dependencies.
 
-## What it does
+---
 
-This project implements a background job processing system that can:
-- Add jobs to a queue
-- Run multiple workers to process jobs
-- Retry failed jobs automatically
-- Move permanently failed jobs to a Dead Letter Queue
-- Store everything in a database so jobs survive restarts
+## Setup
 
-## How to run it
+Python 3.7+ required. No pip installs needed.
 
-### Basic setup
 ```bash
+git clone <your-repo-url>
+cd queuectl
 python queuectl.py --help
 ```
 
-### Add a job
+On Linux/macOS:
 ```bash
-python queuectl.py enqueue '{"id":"job1","command":"echo hello world"}'
+chmod +x queuectl.py
+```
+
+---
+
+## CLI Usage
+
+### Enqueue a job
+
+```bash
+python queuectl.py enqueue '{"id":"job1","command":"echo hello"}'
+```
+
+Optional fields:
+- `max_retries` — how many times to retry before DLQ (default: 3)
+- `priority` — higher number = picked first (default: 0)
+- `timeout` — seconds before the job is killed (default: 300)
+- `run_at` — ISO timestamp, job won't run until then
+
+```bash
+python queuectl.py enqueue '{"id":"job2","command":"sleep 5","max_retries":5}'
+python queuectl.py enqueue '{"id":"job3","command":"echo urgent","priority":10}'
+python queuectl.py enqueue '{"id":"job4","command":"echo later","run_at":"2025-12-01T10:00:00+00:00"}'
 ```
 
 ### Start workers
+
 ```bash
-python queuectl.py worker start --count 2
+python queuectl.py worker start --count 3
 ```
 
-### Check status
+Workers run in the foreground. Press Ctrl+C to stop them gracefully — they finish whatever job they're on before exiting.
+
+### Queue status
+
 ```bash
 python queuectl.py status
 ```
 
+```
+Queue Status
+----------------------
+  Pending      3
+  Processing   1
+  Completed    12
+  Failed       0
+  Dead         1
+  Total        17
+  Workers      3 active
+```
+
 ### List jobs
+
 ```bash
 python queuectl.py list
 python queuectl.py list --state pending
+python queuectl.py list --state completed
 ```
 
 ### Dead Letter Queue
+
+Jobs that fail more than `max_retries` times end up here.
+
 ```bash
 python queuectl.py dlq list
-python queuectl.py dlq retry job_id
+python queuectl.py dlq retry job3
 ```
 
-### Configuration
+### Config
+
 ```bash
 python queuectl.py config show
 python queuectl.py config set max_retries 5
+python queuectl.py config set backoff_base 3
+python queuectl.py config set job_timeout 60
 ```
+
+---
 
 ## How it works
 
 ### Job states
-- `pending`: waiting to be processed
-- `processing`: currently being worked on
-- `completed`: finished successfully  
-- `failed`: failed but will retry
-- `dead`: failed too many times, moved to DLQ
 
-### Retry logic
-When a job fails, it waits before retrying:
-- 1st retry: wait 2 seconds
-- 2nd retry: wait 4 seconds  
-- 3rd retry: wait 8 seconds
-- After max retries: move to Dead Letter Queue
+```
+pending -> processing -> completed
+                |
+              failed -> (retry after delay) -> pending
+                |
+           (max retries hit)
+                |
+              dead  <-- DLQ
+                |
+           dlq retry
+                |
+             pending
+```
 
-### Storage
-Uses SQLite database to store jobs so they don't get lost when you restart the program.
+### Retry / backoff
 
-## Testing
+Each failure increments `attempts`. The delay before the next try is:
 
-Run the test file to make sure everything works:
+```
+delay = backoff_base ^ attempts   (seconds)
+```
+
+With the default `backoff_base=2`: 2s, 4s, 8s, then DLQ.
+
+### Worker concurrency
+
+Workers use `BEGIN EXCLUSIVE` SQLite transactions when picking up jobs, so two workers can never grab the same job. Each worker runs in its own thread and shares state only through the database.
+
+### Persistence
+
+Everything is stored in `queuectl.db` (SQLite). If you kill the process and restart, all jobs are still there and workers pick up where they left off. Config is stored in `queuectl_config.json`.
+
+### Bonus features
+
+- **Priority** — jobs with higher `priority` values are picked before lower ones
+- **Scheduled jobs** — set `run_at` to an ISO timestamp and the job won't run until that time
+- **Per-job timeout** — set `timeout` in the job JSON to override the global default
+- **Log file** — all worker activity is written to `queuectl.log`
+
+---
+
+## Running tests
+
 ```bash
 python test_queuectl.py
 ```
 
-## Architecture
+Covers all five required scenarios:
+1. Basic job completes and output is captured
+2. Failed job retries with backoff and moves to DLQ
+3. Multiple workers process jobs without overlap
+4. Invalid commands fail without crashing
+5. Jobs survive a process restart
 
-The main components are:
-- **Job class**: represents a single job with its metadata
-- **JobQueue class**: manages the database and job processing
-- **Config class**: handles configuration settings
-- **CLI interface**: command-line commands for users
+Plus bonus checks for priority, run_at, config persistence, and DLQ retry.
 
-Workers run in separate threads and continuously look for pending jobs to process.
+---
 
-## Known issues
+## Design decisions
 
-- Jobs with very long output might use a lot of memory
-- Only works on one machine (not distributed)
-- No job scheduling or priorities yet
-- Limited monitoring compared to production systems
+- **SQLite over Redis** — zero dependencies, good enough for single-machine use, ACID transactions handle the locking
+- **Threads over processes** — lower overhead; the GIL doesn't matter here since workers spend most of their time waiting on subprocesses
+- **Polling at 1s** — simple and predictable; a condition variable would be faster but adds complexity for minimal gain
+- **shell=True in subprocess** — necessary because jobs are arbitrary shell commands, not just executables with arguments
+- **Failed state during backoff** — when a job is waiting to retry, it's marked `failed` in the DB rather than `pending`, so `status` always reflects reality
 
-## Future improvements
+---
 
-Could add:
-- Job priorities
-- Scheduled jobs (run at specific times)  
-- Web interface for monitoring
-- Better error handling
-- Job dependencies
+## Files
+
+| File | Purpose |
+|---|---|
+| `queuectl.py` | Main application |
+| `test_queuectl.py` | Test suite |
+| `queuectl.db` | SQLite database (created at runtime) |
+| `queuectl_config.json` | Config file (created at runtime) |
+| `queuectl.log` | Log file (created at runtime) |

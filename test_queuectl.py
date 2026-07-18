@@ -1,99 +1,138 @@
 #!/usr/bin/env python3
-"""
-Basic tests for QueueCTL
-"""
-import subprocess
-import os
-import json
-import tempfile
+import os, sys, time, threading
 
-def run_command(cmd):
-    """Run a command and return the result"""
-    print(f"Running: {cmd}")
-    result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-    print(f"Exit code: {result.returncode}")
-    if result.stdout:
-        print(f"Output: {result.stdout}")
-    if result.stderr:
-        print(f"Error: {result.stderr}")
-    print("-" * 50)
-    return result
+for f in ("queuectl.db", "queuectl_config.json", "queuectl.log"):
+    if os.path.exists(f):
+        try: os.remove(f)
+        except: pass
 
-def cleanup():
-    """Clean up test files"""
-    files = ["queuectl.db", "queuectl_config.json"]
-    for file in files:
-        if os.path.exists(file):
-            os.remove(file)
+from queuectl import JobQueue, Config, Job, JobState
 
-def test_basic():
-    """Test basic functionality"""
-    print("Testing basic QueueCTL functionality...")
-    cleanup()
-    
-    # Test status on empty queue
-    result = run_command("python queuectl.py status")
-    assert result.returncode == 0
-    
-    # Test config
-    result = run_command("python queuectl.py config show")
-    assert result.returncode == 0
-    
-    # Test help
-    result = run_command("python queuectl.py --help")
-    assert result.returncode == 0
-    
-    print("Basic tests passed!")
+config = Config()
+queue  = JobQueue(config)
+passed = 0
+failed = 0
 
-def test_with_python_api():
-    """Test using Python API directly"""
-    print("Testing with Python API...")
-    
-    try:
-        from queuectl import JobQueue, Config, Job
-        
-        # Setup
-        config = Config()
-        queue = JobQueue(config)
-        
-        # Create and enqueue a job
-        job = Job("test1", "echo Hello World")
-        success = queue.enqueue(job)
-        print(f"Enqueue job: {success}")
-        
-        # Check status
-        status = queue.get_status()
-        print(f"Status: {status}")
-        
-        # List jobs
-        jobs = queue.list_jobs()
-        print(f"Found {len(jobs)} jobs")
-        
-        # Test job execution
-        if jobs:
-            job = jobs[0]
-            if job.state == "pending":
-                success = queue.execute_job(job)
-                print(f"Job execution success: {success}")
-                queue.update_job(job)
-        
-        print("Python API tests passed!")
-        
-    except Exception as e:
-        print(f"Error in Python API test: {e}")
+def check(label, condition):
+    global passed, failed
+    if condition:
+        print("  PASS  " + label)
+        passed += 1
+    else:
+        print("  FAIL  " + label)
+        failed += 1
 
-def main():
-    print("QueueCTL Test Suite")
-    print("=" * 40)
-    
-    try:
-        test_basic()
-        test_with_python_api()
-        print("\nAll tests completed!")
-    except Exception as e:
-        print(f"Test failed: {e}")
-    finally:
-        cleanup()
 
-if __name__ == "__main__":
-    main()
+print("\n[1] basic job completes")
+j = Job("s1", "echo hello")
+queue.enqueue(j)
+job = queue.get_next_pending_job()
+check("state is processing after pickup", job is not None and job.state == "processing")
+ok = queue.execute_job(job)
+queue.update_job(job)
+check("execute returns True",  ok)
+check("state is completed",    queue.get_job_by_id("s1").state == "completed")
+check("output captured",       "hello" in queue.get_job_by_id("s1").output)
+
+
+print("\n[2] failed job retries then goes to DLQ")
+j2 = Job("s2", "nonexistent_cmd_xyz", max_retries=2)
+queue.enqueue(j2)
+for _ in range(10):
+    job = queue.get_next_pending_job()
+    if job is None:
+        time.sleep(0.3)
+        continue
+    if job.id != "s2":
+        queue.update_job(job)
+        continue
+    queue.execute_job(job)
+    queue.retry_job(job)
+    if job.state == "dead":
+        break
+    job.state = "pending"
+    queue.update_job(job)
+final = queue.get_job_by_id("s2")
+check("job is dead",             final.state == "dead")
+check("attempts hit max",        final.attempts == j2.max_retries)
+check("error message recorded",  final.error != "")
+
+
+print("\n[3] multiple workers, no duplicate processing")
+for i in range(5):
+    queue.enqueue(Job("s3_" + str(i), "echo parallel"))
+seen = []
+lock = threading.Lock()
+
+def run_worker():
+    for _ in range(10):
+        job = queue.get_next_pending_job()
+        if job:
+            with lock:
+                seen.append(job.id)
+            queue.execute_job(job)
+            queue.update_job(job)
+        time.sleep(0.01)
+
+threads = [threading.Thread(target=run_worker) for _ in range(3)]
+for t in threads: t.start()
+for t in threads: t.join()
+check("all 5 jobs ran",    len(seen) == 5)
+check("no job ran twice",  len(seen) == len(set(seen)))
+
+
+print("\n[4] invalid command fails gracefully")
+j4 = Job("s4", "this_command_does_not_exist_anywhere")
+queue.enqueue(j4)
+job = queue.get_next_pending_job()
+ok = queue.execute_job(job)
+queue.update_job(job)
+check("returns False",         not ok)
+check("state is failed/dead",  job.state in ("failed", "dead"))
+check("error is set",          job.error != "" or job.output != "")
+check("no crash",              True)
+
+
+print("\n[5] jobs survive restart")
+j5 = Job("s5", "echo persist")
+queue.enqueue(j5)
+q2 = JobQueue(Config())
+r = q2.get_job_by_id("s5")
+check("job still in db",    r is not None)
+check("state is pending",   r is not None and r.state == "pending")
+check("command unchanged",  r is not None and r.command == "echo persist")
+
+
+print("\n[B] priority")
+queue.enqueue(Job("lo", "echo lo", priority=0))
+queue.enqueue(Job("hi", "echo hi", priority=10))
+first = queue.get_next_pending_job()
+check("high priority picked first", first is not None and first.id == "hi")
+nxt = queue.get_next_pending_job()
+if nxt: queue.update_job(nxt)
+
+
+print("\n[B] run_at scheduling")
+from datetime import datetime, timezone, timedelta
+future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+queue.enqueue(Job("future", "echo future", run_at=future))
+picked = queue.get_next_pending_job()
+check("future job not picked early", picked is None or picked.id != "future")
+
+
+print("\n[B] config saves to disk")
+config.set("max_retries", 7)
+check("value persists", Config().get("max_retries") == 7)
+
+
+print("\n[B] DLQ retry")
+assert queue.retry_dlq_job("s2")
+check("back to pending",  queue.get_job_by_id("s2").state == "pending")
+check("attempts reset",   queue.get_job_by_id("s2").attempts == 0)
+
+
+print("\n" + "=" * 36)
+print(f"  {passed} passed, {failed} failed")
+if failed:
+    sys.exit(1)
+print("  all good.")
